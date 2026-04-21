@@ -1,0 +1,434 @@
+name: Package SGLang Model Gateway for Offline Development  
+  
+on:  
+  workflow_dispatch:  
+  
+jobs:  
+  # ─────────────────────────────────────────────────────────────  
+  # Job 1: Rust 工具链  
+  # ─────────────────────────────────────────────────────────────  
+  package-rust-toolchain:  
+    name: "Package Rust Toolchain"  
+    runs-on: ubuntu-24.04  
+    steps:  
+      - name: Install Rust 1.90 stable + nightly  
+        run: |  
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.90  
+          source "$HOME/.cargo/env"  
+          rustup toolchain install nightly --profile minimal  
+          rustup component add --toolchain nightly rustfmt  
+          rustc --version  
+          cargo --version  
+  
+      - name: Package Rust toolchain  
+        run: |  
+          tar -czf rust-toolchain.tar.gz \  
+            -C "$HOME" \  
+            .rustup \  
+            .cargo/bin  
+  
+      - name: Upload artifact  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: rust-toolchain  
+          path: rust-toolchain.tar.gz  
+          retention-days: 7  
+  
+  # ─────────────────────────────────────────────────────────────  
+  # Job 2: 系统 APT 包  
+  # ─────────────────────────────────────────────────────────────  
+  package-apt-packages:  
+    name: "Package APT Packages"  
+    runs-on: ubuntu-24.04  
+    steps:  
+      - name: Download APT packages with all dependencies  
+        run: |  
+          sudo apt-get clean  
+          sudo apt-get update  
+          sudo apt-get install -y --download-only \  
+            libssl-dev pkg-config protobuf-compiler redis-server  
+          mkdir -p apt-packages  
+          cp /var/cache/apt/archives/*.deb apt-packages/  
+  
+      - name: Package APT packages  
+        run: tar -czf apt-packages.tar.gz apt-packages/  
+  
+      - name: Upload artifact  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: apt-packages  
+          path: apt-packages.tar.gz  
+          retention-days: 7  
+  
+  # ─────────────────────────────────────────────────────────────  
+  # Job 3: Cargo vendor 依赖  
+  # ─────────────────────────────────────────────────────────────  
+  package-cargo-vendor:  
+    name: "Package Cargo Vendor Dependencies"  
+    runs-on: ubuntu-24.04  
+    steps:  
+      - name: Checkout repository  
+        uses: actions/checkout@v4  
+  
+      - name: Install system dependencies  
+        run: |  
+          sudo apt-get update  
+          sudo apt-get install -y libssl-dev pkg-config protobuf-compiler  
+  
+      - name: Install Rust 1.90  
+        run: |  
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.90  
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH  
+  
+      - name: Vendor all Cargo dependencies  
+        working-directory: sgl-model-gateway  
+        run: cargo vendor vendor/  
+  
+      - name: Configure offline Cargo sources  
+        working-directory: sgl-model-gateway  
+        run: |  
+          cat >> .cargo/config.toml << 'EOF'  
+  
+          [source.crates-io]  
+          replace-with = "vendored-sources"  
+  
+          [source."https://github.com/openai/harmony"]  
+          replace-with = "vendored-sources"  
+  
+          [source.vendored-sources]  
+          directory = "vendor"  
+          EOF  
+  
+      - name: Package vendor directory and offline config  
+        run: |  
+          tar -czf cargo-vendor.tar.gz \  
+            sgl-model-gateway/vendor/ \  
+            sgl-model-gateway/.cargo/config.toml  
+  
+      - name: Upload artifact  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: cargo-vendor  
+          path: cargo-vendor.tar.gz  
+          retention-days: 7  
+  
+  # ─────────────────────────────────────────────────────────────  
+  # Job 4: 项目源代码  
+  # ─────────────────────────────────────────────────────────────  
+  package-source:  
+    name: "Package Source Code"  
+    runs-on: ubuntu-24.04  
+    steps:  
+      - name: Checkout repository  
+        uses: actions/checkout@v4  
+  
+      - name: Package source code and Dockerfile  
+        run: |  
+          tar -czf sgl-model-gateway-source.tar.gz \  
+            --exclude='sgl-model-gateway/vendor' \  
+            --exclude='sgl-model-gateway/target' \  
+            sgl-model-gateway/ \  
+            docker/gateway.Dockerfile  
+  
+      - name: Upload artifact  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: sgl-model-gateway-source  
+          path: sgl-model-gateway-source.tar.gz  
+          retention-days: 7  
+  
+    # ─────────────────────────────────────────────────────────────  
+  # Job 5: 合并所有包 + 生成文档和安装脚本  
+  # ─────────────────────────────────────────────────────────────  
+  bundle-all:  
+    name: "Bundle All Packages"  
+    runs-on: ubuntu-24.04  
+    needs:  
+      - package-rust-toolchain  
+      - package-apt-packages  
+      - package-cargo-vendor  
+      - package-source  
+    steps:  
+      - name: Download all artifacts  
+        uses: actions/download-artifact@v4  
+        with:  
+          path: artifacts/  
+  
+      - name: Generate install.sh  
+        run: |  
+          cat > install.sh << 'INSTALL_EOF'  
+          #!/bin/bash  
+          set -euo pipefail  
+  
+          SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"  
+  
+          echo "========================================"  
+          echo " SGLang Model Gateway 离线安装脚本"  
+          echo "========================================"  
+          echo ""  
+  
+          # Step 1: 安装系统包  
+          echo "[1/6] 安装系统包..."  
+          if ls "$SCRIPT_DIR"/apt-packages/*.deb 1>/dev/null 2>&1; then  
+            sudo dpkg -i "$SCRIPT_DIR"/apt-packages/*.deb || true  
+            sudo apt-get install -f -y  
+          else  
+            echo "  警告：未找到 apt-packages/*.deb，尝试在线安装..."  
+            sudo apt-get update  
+            sudo apt-get install -y libssl-dev pkg-config protobuf-compiler redis-server  
+          fi  
+          echo "  [OK] 系统包安装完成"  
+  
+          # Step 2: 安装 Rust 工具链  
+          echo "[2/6] 安装 Rust 工具链..."  
+          if [ -f "$SCRIPT_DIR/rust-toolchain.tar.gz" ]; then  
+            tar -xzf "$SCRIPT_DIR/rust-toolchain.tar.gz" -C "$HOME"  
+            export PATH="$HOME/.cargo/bin:$PATH"  
+            if ! grep -q 'cargo/bin' ~/.bashrc 2>/dev/null; then  
+              echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc  
+            fi  
+            rustc --version  
+            cargo --version  
+          else  
+            echo "  错误：rust-toolchain.tar.gz 不存在"  
+            exit 1  
+          fi  
+          echo "  [OK] Rust 工具链安装完成"  
+  
+          # Step 3: 解压源代码  
+          echo "[3/6] 解压源代码..."  
+          tar -xzf "$SCRIPT_DIR/sgl-model-gateway-source.tar.gz" -C "$SCRIPT_DIR"  
+          echo "  [OK] 源代码解压完成 -> $SCRIPT_DIR/sgl-model-gateway/"  
+  
+          # Step 4: 解压 Cargo vendor 依赖  
+          echo "[4/6] 解压 Cargo vendor 依赖..."  
+          tar -xzf "$SCRIPT_DIR/cargo-vendor.tar.gz" -C "$SCRIPT_DIR"  
+          echo "  [OK] Cargo vendor 解压完成"  
+  
+          # Step 5: 安装 Python 依赖（内网 pip 源）  
+          echo "[5/6] 安装 Python 依赖（使用内网 pip 源）..."  
+          pip install "maturin>=1.0,<2.0" setproctitle aiohttp orjson uvicorn fastapi requests pytest  
+          echo "  [OK] Python 依赖安装完成"  
+  
+          # Step 6: 构建 Python 绑定  
+          echo "[6/6] 构建 Python 绑定（离线模式）..."  
+          cd "$SCRIPT_DIR/sgl-model-gateway/bindings/python"  
+          CARGO_NET_OFFLINE=true maturin develop --features vendored-openssl  
+          echo "  [OK] Python 绑定构建完成"  
+  
+          echo ""  
+          echo "========================================"  
+          echo " 安装完成！"  
+          echo "========================================"  
+          echo ""  
+          echo "快速启动示例："  
+          echo "  python3 -m sglang_router.launch_router \\"  
+          echo "    --worker-urls http://worker1:8000 \\"  
+          echo "    --policy cache_aware"  
+          echo ""  
+          echo "详细说明请参考 README-offline.md"  
+          INSTALL_EOF  
+          chmod +x install.sh  
+  
+      - name: Generate README-offline.md  
+        run: |  
+          cat > README-offline.md << 'DOC_EOF'  
+          # SGLang Model Gateway 离线部署指南  
+  
+          ## 压缩包内容说明  
+  
+          | 文件名 | 内容 |  
+          |--------|------|  
+          | `rust-toolchain.tar.gz` | Rust 1.90 stable + nightly 工具链（`~/.rustup` + `~/.cargo/bin`） |  
+          | `apt-packages.tar.gz` | 系统依赖 .deb 包（libssl-dev、pkg-config、protobuf-compiler、redis-server 及其依赖） |  
+          | `cargo-vendor.tar.gz` | 所有 Cargo crate 依赖（含 openai-harmony git 依赖）+ 离线 `.cargo/config.toml` |  
+          | `sgl-model-gateway-source.tar.gz` | 项目源代码 + `docker/gateway.Dockerfile` |  
+          | `install.sh` | 一键安装脚本 |  
+  
+          ---  
+  
+          ## 前提条件  
+  
+          - Ubuntu 22.04 / 24.04（x86_64）  
+          - 内网有 Python pip 源（maturin、aiohttp、uvicorn、fastapi 等通过 pip 安装）  
+          - Docker（仅在需要构建/运行镜像时）  
+  
+          ---  
+  
+          ## 导入步骤  
+  
+          ### 步骤 1：解压完整包  
+  
+          ```bash  
+          tar -xzf sgl-model-gateway-offline-package.tar.gz  
+          cd sgl-model-gateway-offline-package  
+          ```  
+  
+          ### 步骤 2：执行一键安装脚本  
+  
+          ```bash  
+          chmod +x install.sh  
+          ./install.sh  
+          ```  
+  
+          脚本将自动完成以下操作：  
+          1. 安装系统包（libssl-dev、pkg-config、protobuf-compiler、redis-server）  
+          2. 安装 Rust 工具链（1.90 stable + nightly）  
+          3. 解压项目源代码  
+          4. 解压 Cargo vendor 依赖（完全离线，无需访问 crates.io）  
+          5. 通过内网 pip 源安装 Python 依赖  
+          6. 构建 Python 绑定（`maturin develop`，离线模式）  
+  
+          安装完成后，`python3 -m sglang_router.launch_router` 命令即可使用。  
+  
+          ---  
+  
+          ## 启动方式  
+  
+          ### 方式一：Python 启动器（推荐，install.sh 执行后即可用）  
+  
+          ```bash  
+          python3 -m sglang_router.launch_router \  
+            --worker-urls http://worker1:8000 http://worker2:8000 \  
+            --policy cache_aware  
+          ```  
+  
+          ### 方式二：Rust 二进制（需先手动构建）  
+  
+          ```bash  
+          cd sgl-model-gateway-offline-package/sgl-model-gateway  
+          CARGO_NET_OFFLINE=true cargo build --release --features vendored-openssl  
+  
+          ./target/release/sgl-model-gateway \  
+            --worker-urls http://worker1:8000 http://worker2:8000 \  
+            --policy cache_aware  
+          ```  
+  
+          ### 方式三：多模型 IGW 模式  
+  
+          ```bash  
+          ./target/release/sgl-model-gateway \  
+            --enable-igw \  
+            --policy cache_aware \  
+            --max-concurrent-requests 512  
+  
+          # 动态注册 worker（另开终端）  
+          curl -X POST http://localhost:30000/workers \  
+            -H "Content-Type: application/json" \  
+            -d '{"url": "http://worker-a:8000", "model_id": "mistral"}'  
+          ```  
+  
+          ### 方式四：Prefill/Decode 分离模式  
+  
+          ```bash  
+          ./target/release/sgl-model-gateway \  
+            --pd-disaggregation \  
+            --prefill http://prefill1:30001 \  
+            --decode http://decode1:30011 \  
+            --policy cache_aware  
+          ```  
+  
+          ### 验证启动  
+  
+          ```bash  
+          # 健康检查  
+          curl http://localhost:30000/health  
+  
+          # 查看已注册的 worker  
+          curl http://localhost:30000/workers  
+          ```  
+  
+          网关默认监听 **30000** 端口。  
+  
+          ---  
+  
+          ## 构建 Docker 镜像  
+  
+          > **说明**：`docker/gateway.Dockerfile` 在容器内会重新从网络下载 Rust 和 uv。  
+          > 如果 Docker 构建环境可以访问外网，直接执行以下步骤即可。  
+          > 如果无法访问外网，请先在有网络的机器构建镜像，再用 `docker save/load` 传输。  
+  
+          ### 步骤 1：构建镜像  
+  
+          在包含 `sgl-model-gateway/` 和 `docker/` 的目录下执行（即解压后的 `sgl-model-gateway-offline-package/` 目录）：  
+  
+          ```bash  
+          cd sgl-model-gateway-offline-package  
+  
+          docker build . -f docker/gateway.Dockerfile \  
+            -t sgl-model-gateway:local  
+          ```  
+  
+          ### 步骤 2：通过镜像启动  
+  
+          ```bash  
+          docker run -d \  
+            --name sgl-gateway \  
+            -p 30000:30000 \  
+            sgl-model-gateway:local \  
+            --worker-urls http://worker1:8000 http://worker2:8000 \  
+            --policy cache_aware  
+  
+          # 查看日志  
+          docker logs -f sgl-gateway  
+  
+          # 健康检查  
+          curl http://localhost:30000/health  
+          ```  
+  
+          ### 步骤 3：保存镜像（传输到其他内网机器）  
+  
+          ```bash  
+          # 保存镜像为 tar 包  
+          docker save sgl-model-gateway:local | gzip > sgl-model-gateway-image.tar.gz  
+  
+          # 在目标机器上加载  
+          docker load < sgl-model-gateway-image.tar.gz  
+  
+          # 启动  
+          docker run -d \  
+            --name sgl-gateway \  
+            -p 30000:30000 \  
+            sgl-model-gateway:local \  
+            --worker-urls http://worker1:8000 \  
+            --policy cache_aware  
+          ```  
+  
+          ---  
+  
+          ## 常见问题  
+  
+          | 问题 | 解决方案 |  
+          |------|----------|  
+          | `cargo: command not found` | 执行 `source ~/.bashrc` 或 `export PATH="$HOME/.cargo/bin:$PATH"` |  
+          | `error: failed to get crates.io index` | 确认 `.cargo/config.toml` 中已配置 `vendored-sources`（install.sh 已自动处理） |  
+          | `protoc: command not found` | 确认 `protobuf-compiler` 已安装（`protoc --version`） |  
+          | `maturin: command not found` | 执行 `pip install "maturin>=1.0,<2.0"` |  
+          | OpenSSL 编译错误 | 确保使用 `--features vendored-openssl` 参数（install.sh 已自动处理） |  
+          | Docker 构建时无法访问外网 | 先在有网络的机器构建镜像，再用 `docker save/load` 传输 |  
+          DOC_EOF  
+  
+      - name: Assemble final bundle  
+        run: |  
+          mkdir -p sgl-model-gateway-offline-package  
+  
+          cp artifacts/rust-toolchain/rust-toolchain.tar.gz \  
+            sgl-model-gateway-offline-package/  
+          cp artifacts/apt-packages/apt-packages.tar.gz \  
+            sgl-model-gateway-offline-package/  
+          cp artifacts/cargo-vendor/cargo-vendor.tar.gz \  
+            sgl-model-gateway-offline-package/  
+          cp artifacts/sgl-model-gateway-source/sgl-model-gateway-source.tar.gz \  
+            sgl-model-gateway-offline-package/  
+          cp install.sh        sgl-model-gateway-offline-package/  
+          cp README-offline.md sgl-model-gateway-offline-package/  
+  
+          tar -czf sgl-model-gateway-offline-package.tar.gz \  
+            sgl-model-gateway-offline-package/  
+  
+      - name: Upload final bundle  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: sgl-model-gateway-offline-package  
+          path: sgl-model-gateway-offline-package.tar.gz  
+          retention-days: 7
