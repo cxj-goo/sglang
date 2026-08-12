@@ -20,19 +20,39 @@ on:
 
 jobs:
   build-wheel:
-    # 使用包含 CUDA 的 PyTorch 镜像作为基础环境，避免手动安装 CUDA Toolkit
     runs-on: ubuntu-latest
     container:
-      image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
-      options: --gpus all # 如果需要 GPU 运行时来测试，可以加上，但编译本身通常不需要
+      image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel # 使用 -devel 镜像以包含编译工具
+      options: --gpus all
 
     steps:
+      # ✅ 新增步骤：安装 NVIDIA Container Toolkit
+      - name: Set up NVIDIA Container Toolkit
+        run: |
+          echo "🔧 Installing NVIDIA Container Toolkit..."
+          # 1. 添加 NVIDIA 的包仓库和 GPG 密钥
+          curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+          curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
+            sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+            sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+
+          # 2. 更新包列表并安装 toolkit
+          sudo apt-get update
+          sudo apt-get install -y nvidia-container-toolkit
+
+          # 3. 配置 Docker 使用 nvidia 作为默认运行时
+          sudo nvidia-ctk runtime configure --runtime=docker
+
+          # 4. 重启 Docker 服务使配置生效
+          sudo systemctl restart docker
+          echo "✅ NVIDIA Container Toolkit setup complete."
+
       - name: Checkout SGLang Repository
         uses: actions/checkout@v4
         with:
           repository: sgl-project/sglang
           ref: ${{ github.event.inputs.sgl_tag }}
-          submodules: 'recursive' # 确保检出子模块
+          submodules: 'recursive'
           fetch-depth: 1
 
       - name: Set up Python
@@ -44,15 +64,12 @@ jobs:
         run: |
           echo "🔨 Installing build dependencies..."
           python -m pip install --upgrade pip
-          # 安装编译所需的依赖，如 cmake, ninja, packaging 等
           pip install cmake ninja packaging wheel setuptools
 
       - name: Build sgl-kernel Wheel
         run: |
           echo "🏗️ Building sgl-kernel from source..."
           cd sgl-kernel
-          # 使用 pip wheel 命令进行构建，--no-build-isolation 确保使用环境中已安装的依赖
-          # -w 指定输出目录
           pip wheel . --no-build-isolation -w ../dist
           cd ..
           ls -lh dist/
@@ -62,13 +79,12 @@ jobs:
           echo "✅ Verifying the built wheel..."
           WHEEL_FILE=$(ls dist/sgl_kernel-*.whl)
           echo "Built wheel: $WHEEL_FILE"
-          # 简单检查 wheel 内容
           unzip -l $WHEEL_FILE | grep -E "\.so$|\.pyd$" | head -n 10
 
       - name: Package into tar.gz
         id: package
         run: |
-          ARCHIVE_NAME="sgl-kernel-0.3.21-cu12x-$(echo ${{ github.event.inputs.python_version }} | tr -d '.').tar.gz"
+          ARCHIVE_NAME="sgl-kernel-0.3.21-cu124-py${{ github.event.inputs.python_version }}.tar.gz"
           tar czf "$ARCHIVE_NAME" -C dist .
           echo "📦 Created archive: $ARCHIVE_NAME"
           echo "archive_name=$ARCHIVE_NAME" >> $GITHUB_OUTPUT
