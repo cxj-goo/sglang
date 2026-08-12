@@ -1,77 +1,81 @@
+name: Build sgl-kernel 0.3.21 from Source
+
 on:
   workflow_dispatch:
     inputs:
       python_version:
-        description: 'Python version (cp310 / cp311 / cp312)'
+        description: 'Python version for the base image (e.g., 3.10, 3.11)'
         required: true
-        default: 'cp310'
+        default: '3.10'
         type: choice
         options:
-          - cp310
-          - cp311
-          - cp312
+          - '3.10'
+          - '3.11'
+          - '3.12'
+      sgl_tag:
+        description: 'SGLang tag to build from (e.g., v0.5.6)'
+        required: true
+        default: 'v0.5.6'
+        type: string
 
 jobs:
-  download-and-package:
+  build-wheel:
+    # 使用包含 CUDA 的 PyTorch 镜像作为基础环境，避免手动安装 CUDA Toolkit
     runs-on: ubuntu-latest
+    container:
+      image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+      options: --gpus all # 如果需要 GPU 运行时来测试，可以加上，但编译本身通常不需要
+
     steps:
+      - name: Checkout SGLang Repository
+        uses: actions/checkout@v4
+        with:
+          repository: sgl-project/sglang
+          ref: ${{ github.event.inputs.sgl_tag }}
+          submodules: 'recursive' # 确保检出子模块
+          fetch-depth: 1
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: ${{ github.event.inputs.python_version }}
 
-      - name: Download sgl-kernel wheel from SGLang Releases
+      - name: Install Build Dependencies
         run: |
-          PYTHON_TAG="${{ github.event.inputs.python_version }}"
-          WHEEL_NAME="sgl_kernel-0.3.21+cu121-${PYTHON_TAG}-${PYTHON_TAG}-manylinux2014_x86_64.whl"
-          DOWNLOAD_URL="https://github.com/sgl-project/sglang/releases/download/v0.5.6/${WHEEL_NAME}"
+          echo "🔨 Installing build dependencies..."
+          python -m pip install --upgrade pip
+          # 安装编译所需的依赖，如 cmake, ninja, packaging 等
+          pip install cmake ninja packaging wheel setuptools
 
-          echo "⬇️ Downloading: ${WHEEL_NAME}"
-          echo " From: ${DOWNLOAD_URL}"
-
-          # 下载 wheel，失败时给出明确提示
-          if ! wget -q --show-progress "${DOWNLOAD_URL}" -O "${WHEEL_NAME}"; then
-            echo "❌ Download failed. The wheel may not exist at this URL."
-            echo " Please check: https://github.com/sgl-project/sglang/releases/tag/v0.5.6"
-            exit 1
-          fi
-
-          echo "✅ Downloaded successfully"
-          ls -lh "${WHEEL_NAME}"
-
-      - name: Verify wheel integrity
+      - name: Build sgl-kernel Wheel
         run: |
-          pip install zipfile
-          python3 -c "
-          import zipfile, sys, glob
-          whl = glob.glob('sgl_kernel-*.whl')[0]
-          try:
-              z = zipfile.ZipFile(whl)
-              names = z.namelist()
-              print(f'Wheel contains {len(names)} files')
-              # 检查是否包含 CUDA 12 相关的 so 文件
-              cuda_files = [n for n in names if '.so' in n and 'sm' in n]
-              print(f'CUDA kernel files: {len(cuda_files)}')
-              for f in cuda_files[:5]:
-                  print(f' - {f}')
-              z.close()
-              print('✅ Wheel integrity verified')
-          except Exception as e:
-              print(f'❌ Wheel verification failed: {e}')
-              sys.exit(1)
-          "
+          echo "🏗️ Building sgl-kernel from source..."
+          cd sgl-kernel
+          # 使用 pip wheel 命令进行构建，--no-build-isolation 确保使用环境中已安装的依赖
+          # -w 指定输出目录
+          pip wheel . --no-build-isolation -w ../dist
+          cd ..
+          ls -lh dist/
+
+      - name: Verify Wheel
+        run: |
+          echo "✅ Verifying the built wheel..."
+          WHEEL_FILE=$(ls dist/sgl_kernel-*.whl)
+          echo "Built wheel: $WHEEL_FILE"
+          # 简单检查 wheel 内容
+          unzip -l $WHEEL_FILE | grep -E "\.so$|\.pyd$" | head -n 10
 
       - name: Package into tar.gz
+        id: package
         run: |
-          ARCHIVE_NAME="sgl-kernel-0.3.21-cu121-${{ github.event.inputs.python_version }}.tar.gz"
-          tar czf "${ARCHIVE_NAME}" sgl_kernel-*.whl
-          echo "📦 Created archive: ${ARCHIVE_NAME}"
-          ls -lh "${ARCHIVE_NAME}"
-          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> $GITHUB_ENV
+          ARCHIVE_NAME="sgl-kernel-0.3.21-cu12x-$(echo ${{ github.event.inputs.python_version }} | tr -d '.').tar.gz"
+          tar czf "$ARCHIVE_NAME" -C dist .
+          echo "📦 Created archive: $ARCHIVE_NAME"
+          echo "archive_name=$ARCHIVE_NAME" >> $GITHUB_OUTPUT
 
-      - name: Upload artifact
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ARCHIVE_NAME }}
-          path: ${{ env.ARCHIVE_NAME }}
+          name: ${{ steps.package.outputs.archive_name }}
+          path: ${{ steps.package.outputs.archive_name }}
           retention-days: 7
